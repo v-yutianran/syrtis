@@ -155,13 +155,14 @@ install-local:
 	fi; \
 	VERSION="$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"; \
 	VERSION="$${VERSION:-1.0.0}"; \
+	BUILD_NUMBER="$$(git rev-list --count HEAD 2>/dev/null || echo 100)"; \
 	cargo build --release; \
 	if [ target/release/libtb_core_ffi.a -nt .build/release/Syrtis ]; then rm -f .build/release/Syrtis; fi; \
 	if [ Sources/CTB/include/ctb.h -nt .build/release/Syrtis ]; then \
 		rm -rf .build/*/release/ModuleCache .build/*/release/TokenBarCore.build \
 			.build/*/release/Syrtis.build .build/release/Syrtis; \
 	fi; \
-	scripts/bundle.sh "$$VERSION"; \
+	scripts/bundle.sh "$$VERSION" "$$BUILD_NUMBER"; \
 	if pgrep -f '/Applications/Syrtis.app/Contents/MacOS/Syrtis' >/dev/null 2>&1; then \
 		echo "==> quitting running /Applications/Syrtis.app"; \
 		osascript -e 'tell application "/Applications/Syrtis.app" to quit' >/dev/null 2>&1 || true; \
