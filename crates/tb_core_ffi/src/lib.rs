@@ -160,6 +160,34 @@ static TEST_CONFIG_LOCK: std::sync::OnceLock<Option<std::fs::File>> = std::sync:
 #[cfg_attr(windows, link_section = ".CRT$XCU")]
 static ISOLATE_TEST_CONFIG: extern "C" fn() = isolate_test_config;
 
+/// Discover Orca-isolated Antigravity conversation directories under
+/// `<home>/Library/Application Support/orca/agy-sessions/<hash>/conversations`.
+///
+/// Only existing `conversations` subdirectories are collected so sibling
+/// `conversation_summaries.db` files are never opened by the scanner.
+/// Missing or unreadable roots silently return an empty list.
+#[cfg(target_os = "macos")]
+fn discover_orca_agy_conversation_dirs(home: &std::path::Path) -> Vec<PathBuf> {
+    let sessions_root = home
+        .join("Library")
+        .join("Application Support")
+        .join("orca")
+        .join("agy-sessions");
+    let Ok(entries) = std::fs::read_dir(&sessions_root) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let conv_dir = entry.path().join("conversations");
+        if conv_dir.is_dir() {
+            dirs.push(conv_dir);
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    dirs
+}
+
 /// Snapshot the local source roots used by every FFI report and parse path.
 /// Environment roots are process-startup configuration: changing them requires
 /// restarting the FFI process. Cache keys intentionally do not fingerprint roots.
@@ -224,6 +252,23 @@ impl LocalSourceContext {
             &cursor_sync::config(),
             self.home_dir.as_deref(),
         );
+        #[cfg(target_os = "macos")]
+        if self.use_env_roots {
+            if let Some(home) = self.home_dir.clone().or_else(dirs::home_dir) {
+                let orca_dirs = discover_orca_agy_conversation_dirs(&home);
+                if !orca_dirs.is_empty() {
+                    let entry = settings
+                        .extra_scan_paths
+                        .entry("antigravity-cli".to_string())
+                        .or_default();
+                    for dir in orca_dirs {
+                        if !entry.contains(&dir) {
+                            entry.push(dir);
+                        }
+                    }
+                }
+            }
+        }
         settings
     }
 
@@ -4659,6 +4704,144 @@ mod tests {
         assert!(tail.trace(-5).is_empty());
         // A pathological window must saturate, not panic/overflow.
         assert!(tail.trace(i64::MAX).is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discover_orca_agy_conversation_dirs_filters_and_sorts() {
+        let home = tempfile::tempdir().unwrap();
+        // Missing agy-sessions root returns empty without error.
+        assert!(discover_orca_agy_conversation_dirs(home.path()).is_empty());
+
+        let sessions = home
+            .path()
+            .join("Library/Application Support/orca/agy-sessions");
+        let hash_b_conv = sessions.join("hash_b/conversations");
+        let hash_a_conv = sessions.join("hash_a/conversations");
+        let hash_c = sessions.join("hash_c");
+        let hash_d = sessions.join("hash_d");
+        std::fs::create_dir_all(&hash_b_conv).unwrap();
+        std::fs::create_dir_all(&hash_a_conv).unwrap();
+        std::fs::create_dir_all(&hash_c).unwrap();
+        std::fs::create_dir_all(&hash_d).unwrap();
+        std::fs::write(sessions.join("hash_b/conversation_summaries.db"), b"stub").unwrap();
+        std::fs::write(sessions.join("stray.db"), b"stub").unwrap();
+        // A regular file named `conversations` must not be collected.
+        std::fs::write(hash_d.join("conversations"), b"not a dir").unwrap();
+
+        let discovered = discover_orca_agy_conversation_dirs(home.path());
+        assert_eq!(discovered, vec![hash_a_conv, hash_b_conv]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn orca_agy_sessions_are_scanned_for_antigravity_cli_only_when_env_roots_enabled() {
+        fn encode_varint(mut value: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut byte = (value & 0x7f) as u8;
+                value >>= 7;
+                if value != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if value == 0 {
+                    break;
+                }
+            }
+            out
+        }
+        fn enc_varint(field: u64, value: u64) -> Vec<u8> {
+            let mut out = encode_varint(field << 3);
+            out.extend(encode_varint(value));
+            out
+        }
+        fn enc_len(field: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = encode_varint((field << 3) | 2);
+            out.extend(encode_varint(payload.len() as u64));
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let _g = extra_scan_paths::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        extra_scan_paths::reset_for_test();
+
+        let home = tempfile::tempdir().unwrap();
+        let conv_dir = home
+            .path()
+            .join("Library/Application Support/orca/agy-sessions/session-hash-1/conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+        // Sibling summaries DB must be ignored.
+        std::fs::write(
+            conv_dir.parent().unwrap().join("conversation_summaries.db"),
+            b"not-a-session",
+        )
+        .unwrap();
+
+        let mut usage = Vec::new();
+        usage.extend(enc_varint(1, 1132)); // model enum
+        usage.extend(enc_varint(2, 500)); // input
+        usage.extend(enc_varint(3, 340)); // total output
+        usage.extend(enc_varint(5, 16000)); // cacheRead
+        usage.extend(enc_varint(9, 40)); // thinking / reasoning
+        usage.extend(enc_varint(10, 300)); // response output
+        usage.extend(enc_len(11, b"orca-resp-1")); // responseId
+
+        let mut gen_time = Vec::new();
+        gen_time.extend(enc_varint(1, 1_796_889_600)); // 2026-12-10T08:00:00Z
+        gen_time.extend(enc_varint(2, 0));
+        let gen9 = enc_len(4, &gen_time);
+
+        let mut chat_model = Vec::new();
+        chat_model.extend(enc_len(4, &usage));
+        chat_model.extend(enc_len(9, &gen9));
+        chat_model.extend(enc_len(19, b"gemini-4-neon"));
+        let blob = enc_len(1, &chat_model);
+
+        let db_path = conv_dir.join("conv-1.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO gen_metadata (idx, data) VALUES (?1, ?2)",
+            rusqlite::params![0i64, blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        // use_env_roots: true -> Orca agy-sessions conversations are auto-discovered and parsed.
+        let live_ctx = LocalSourceContext::for_home(home.path().to_path_buf());
+        let live_opts = live_ctx.parse_options(None, Some(vec!["antigravity-cli".to_string()]));
+        assert_eq!(
+            live_opts.scanner_settings.extra_scan_paths.get("antigravity-cli"),
+            Some(&vec![conv_dir.clone()])
+        );
+        let parsed = tokscale_core::parse_local_clients(live_opts).unwrap();
+        assert_eq!(parsed.messages.len(), 1);
+        let msg = &parsed.messages[0];
+        assert_eq!(msg.client, "antigravity-cli");
+        assert_eq!(msg.model_id, "gemini-4-neon");
+        assert_eq!(msg.input, 500);
+        assert_eq!(msg.output, 300);
+        assert_eq!(msg.reasoning, 40);
+        assert_eq!(msg.cache_read, 16000);
+
+        // use_env_roots: false (pinned corpus) -> Orca discovery is disabled.
+        let corpus_ctx = LocalSourceContext::for_corpus(home.path().to_path_buf());
+        let corpus_opts = corpus_ctx.parse_options(None, Some(vec!["antigravity-cli".to_string()]));
+        assert!(
+            !corpus_opts
+                .scanner_settings
+                .extra_scan_paths
+                .contains_key("antigravity-cli")
+        );
+        let corpus_parsed = tokscale_core::parse_local_clients(corpus_opts).unwrap();
+        assert!(corpus_parsed.messages.is_empty());
     }
 }
 
