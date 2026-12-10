@@ -2316,12 +2316,24 @@ enum AccountsCopy {
     static let antigravityConfirm = [confirmTitle, confirmBody, confirmOk, confirmCancel]
     /// Every string that has a translation; the product names `claude` and
     /// `antigravity` are intentionally the same in every language.
-    static let translated = [page, moreDetails, claudeSummary, dshSummary, dshDetails, antigravitySummary,
-                             autoToggle, piSummary, cursorSummary, removeNamed, folderMissing, addConfigDir,
-                             addFolder, addPrompt, removeHelp, unreadableFolders, rejectedPaths, capturing,
-                             captureCurrent, autoPaused, autoUnavailable]
-        + claudeDetails + refusalSentences + piDetails + antigravityDetails + antigravityConfirm + antigravityRemote
-        + antigravityMessages + CursorSync.Copy.all + factoryCopy
+    static let translated: [String] = {
+        let groups: [[String]] = [
+            [page, moreDetails, claudeSummary, dshSummary, dshDetails, antigravitySummary,
+             autoToggle, piSummary, cursorSummary, removeNamed, folderMissing, addConfigDir,
+             addFolder, addPrompt, removeHelp, unreadableFolders, rejectedPaths, capturing,
+             captureCurrent, autoPaused, autoUnavailable],
+            claudeDetails,
+            refusalSentences,
+            piDetails,
+            antigravityDetails,
+            antigravityConfirm,
+            antigravityRemote,
+            antigravityMessages,
+            CursorSync.Copy.all,
+            factoryCopy,
+        ]
+        return groups.flatMap { $0 }
+    }()
 }
 
 /// ⓘ next to a section header; the popover holds the long explanation.

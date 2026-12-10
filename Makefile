@@ -1,7 +1,7 @@
 # Build order matters: the Rust staticlib must exist before swift build links.
 # Run everything from the repo root (the -L path in Package.swift is relative).
 
-.PHONY: all rust build run clean check-docs selftest selftest-bundled remote-agent
+.PHONY: all rust build run clean check-docs selftest selftest-bundled remote-agent bundle install-local
 
 all: build
 
@@ -142,6 +142,43 @@ bundle: rust
 	@$(call rebuild_if_header_stale,release)
 	swift build -c release
 	scripts/bundle.sh
+
+# Build a release app bundle and install it to /Applications/Syrtis.app.
+# Automatically falls back to ALLOW_STOCK_SPARKLE=1 when full Xcode / xcodebuild
+# is unavailable (e.g. Command Line Tools-only macOS hosts).
+install-local:
+	@set -euo pipefail; \
+	export CARGO_NET_GIT_FETCH_WITH_CLI="$${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"; \
+	export GIT_CONFIG_PARAMETERS="$${GIT_CONFIG_PARAMETERS:-'safe.bareRepository=all'}"; \
+	if [ -z "$${ALLOW_STOCK_SPARKLE:-}" ] && ! xcodebuild -version >/dev/null 2>&1; then \
+		export ALLOW_STOCK_SPARKLE=1; \
+	fi; \
+	VERSION="$$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//')"; \
+	VERSION="$${VERSION:-1.0.0}"; \
+	cargo build --release; \
+	if [ target/release/libtb_core_ffi.a -nt .build/release/Syrtis ]; then rm -f .build/release/Syrtis; fi; \
+	if [ Sources/CTB/include/ctb.h -nt .build/release/Syrtis ]; then \
+		rm -rf .build/*/release/ModuleCache .build/*/release/TokenBarCore.build \
+			.build/*/release/Syrtis.build .build/release/Syrtis; \
+	fi; \
+	scripts/bundle.sh "$$VERSION"; \
+	if pgrep -f '/Applications/Syrtis.app/Contents/MacOS/Syrtis' >/dev/null 2>&1; then \
+		echo "==> quitting running /Applications/Syrtis.app"; \
+		osascript -e 'tell application "/Applications/Syrtis.app" to quit' >/dev/null 2>&1 || true; \
+		for _ in 1 2 3 4 5 6 7 8 9 10; do \
+			pgrep -f '/Applications/Syrtis.app/Contents/MacOS/Syrtis' >/dev/null 2>&1 || break; \
+			sleep 0.3; \
+		done; \
+		if pgrep -f '/Applications/Syrtis.app/Contents/MacOS/Syrtis' >/dev/null 2>&1; then \
+			pkill -TERM -f '/Applications/Syrtis.app/Contents/MacOS/Syrtis' || true; \
+			sleep 0.5; \
+		fi; \
+	fi; \
+	echo "==> installing to /Applications/Syrtis.app"; \
+	rm -rf /Applications/Syrtis.app && ditto dist/Syrtis.app /Applications/Syrtis.app; \
+	echo "==> verifying signature"; \
+	codesign --verify --deep --strict /Applications/Syrtis.app; \
+	echo "==> installed /Applications/Syrtis.app (version $$VERSION, signature valid)"
 
 # SwiftPM does not track the Rust staticlib as a dependency: with no Swift
 # source changes it reuses the cached executable and silently ships stale

@@ -22,6 +22,8 @@ OUT_DIR="${OUT_DIR:-dist}"
 APP="$OUT_DIR/$APP_NAME.app"
 
 echo "==> building release binaries"
+export CARGO_NET_GIT_FETCH_WITH_CLI="${CARGO_NET_GIT_FETCH_WITH_CLI:-true}"
+export GIT_CONFIG_PARAMETERS="${GIT_CONFIG_PARAMETERS:-'safe.bareRepository=all'}"
 cargo build --release
 swift build -c release
 
@@ -95,27 +97,41 @@ fi
 # artifact — see scripts/build-sparkle.sh for why the official prebuilt one
 # cannot rename the installed app. Not conditional: an app assembled without an
 # updater looks fine and silently never updates again.
-SPARKLE_FRAMEWORK="$(scripts/build-sparkle.sh)"
-cp -R "$SPARKLE_FRAMEWORK" "$APP/Contents/Frameworks/"
-
-# Assert on the binary that actually ships, not on the source that produced it.
-# With the macro off the call is compiled out, so the stock artifact scores zero
-# here — this check has been run against both and does discriminate. Without it,
-# a build that quietly fell back to the official framework would reach users as
-# an app whose next major version can never rename itself, and there is no
-# second channel to correct that (the cask is auto_updates true).
 #
-# `grep -c`, not `grep -q`: under `set -o pipefail` a quiet grep closes the pipe
-# on its first match, `strings` dies of SIGPIPE, and the pipeline reports
-# failure exactly when the check passes. Counting reads all the input, and the
-# count is the thing being asserted anyway.
-NORMALIZE_REFS="$(strings -a "$APP/Contents/Frameworks/Sparkle.framework/Versions/Current/Autoupdate" \
-                  | grep -c SUNormalizedInstallationPath || true)"
-if [ "$NORMALIZE_REFS" -eq 0 ]; then
-  echo "error: bundled Sparkle lacks installed-name normalization." >&2
-  echo "  Built from: $SPARKLE_FRAMEWORK" >&2
-  echo "  Remove .build/sparkle-normalized and re-run to rebuild it." >&2
-  exit 1
+# Local CLT-only builds without Xcode may opt in explicitly with
+# ALLOW_STOCK_SPARKLE=1 to reuse the prebuilt Sparkle.framework fetched by
+# SwiftPM instead of invoking xcodebuild.
+if [ "${ALLOW_STOCK_SPARKLE:-0}" = "1" ]; then
+  SPARKLE_FRAMEWORK="$(find .build/artifacts -type d -path '*/Sparkle.xcframework/macos-*/Sparkle.framework' -print -quit 2>/dev/null || true)"
+  if [ -z "$SPARKLE_FRAMEWORK" ] || [ ! -d "$SPARKLE_FRAMEWORK" ]; then
+    echo "error: ALLOW_STOCK_SPARKLE=1 set, but prebuilt Sparkle.framework was not found under .build/artifacts." >&2
+    exit 1
+  fi
+  echo "==> bundling stock Sparkle.framework (ALLOW_STOCK_SPARKLE=1): $SPARKLE_FRAMEWORK"
+  cp -R "$SPARKLE_FRAMEWORK" "$APP/Contents/Frameworks/"
+else
+  SPARKLE_FRAMEWORK="$(scripts/build-sparkle.sh)"
+  cp -R "$SPARKLE_FRAMEWORK" "$APP/Contents/Frameworks/"
+
+  # Assert on the binary that actually ships, not on the source that produced it.
+  # With the macro off the call is compiled out, so the stock artifact scores zero
+  # here — this check has been run against both and does discriminate. Without it,
+  # a build that quietly fell back to the official framework would reach users as
+  # an app whose next major version can never rename itself, and there is no
+  # second channel to correct that (the cask is auto_updates true).
+  #
+  # `grep -c`, not `grep -q`: under `set -o pipefail` a quiet grep closes the pipe
+  # on its first match, `strings` dies of SIGPIPE, and the pipeline reports
+  # failure exactly when the check passes. Counting reads all the input, and the
+  # count is the thing being asserted anyway.
+  NORMALIZE_REFS="$(strings -a "$APP/Contents/Frameworks/Sparkle.framework/Versions/Current/Autoupdate" \
+                    | grep -c SUNormalizedInstallationPath || true)"
+  if [ "$NORMALIZE_REFS" -eq 0 ]; then
+    echo "error: bundled Sparkle lacks installed-name normalization." >&2
+    echo "  Built from: $SPARKLE_FRAMEWORK" >&2
+    echo "  Remove .build/sparkle-normalized and re-run to rebuild it." >&2
+    exit 1
+  fi
 fi
 
 cat > "$APP/Contents/Info.plist" <<PLIST

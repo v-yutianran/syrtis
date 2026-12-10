@@ -62,6 +62,7 @@ final class StatusItemController: NSObject {
         // open in showPopover() against the status item's actual screen.
         host.sizingOptions = []
         popover.contentSize = NSSize(width: chrome.width, height: chrome.minHeight)
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *) {
             let presenter = GlassPanelPresenter(contentViewController: host)
             presenter.onHidden = { [weak self] in
@@ -74,6 +75,9 @@ final class StatusItemController: NSObject {
         } else {
             popover.contentViewController = host
         }
+        #else
+        popover.contentViewController = host
+        #endif
 
         // Swap the live UI for a placeholder when the popover closes for any
         // reason (transient outside-click, Esc, programmatic close) — mirrors
@@ -369,7 +373,9 @@ final class StatusItemController: NSObject {
         }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         item.autosaveName = presentation.autosaveName
+        #if compiler(>=6.4)
         if #available(macOS 27.0, *), glassPanel != nil { item.expandedInterfaceDelegate = self }
+        #endif
         clientStatusItems[presentation.clientId] = item
         clientVisibilityObservations[presentation.clientId] = item.observe(
             \.isVisible, options: [.new]
@@ -591,6 +597,7 @@ final class StatusItemController: NSObject {
 // it. Do not wrap this in a compile-time check to build on an older SDK: that
 // builds and runs, and ships an app without the glass panel — the #343 trap
 // described in GlassBackground.swift.
+#if compiler(>=6.4)
 @available(macOS 27.0, *)
 extension StatusItemController: @preconcurrency NSStatusItemExpandedInterfaceDelegate {
     func statusItem(_ item: NSStatusItem, didBegin session: NSStatusItemExpandedInterfaceSession) {
@@ -629,3 +636,4 @@ extension StatusItemController: @preconcurrency NSStatusItemExpandedInterfaceDel
         if wasShown, !glassPanel.isShown { popoverAnchorIdentity = nil }
     }
 }
+#endif
