@@ -3721,7 +3721,7 @@ async fn claude_header_snapshot(
 }
 
 fn load_codex_credentials() -> Result<CodexCredentials, String> {
-    load_codex_credentials_from(&codex_home().join("auth.json"))
+    load_codex_credentials_from(&codex_auth_path())
 }
 
 fn load_codex_credentials_from(auth_path: &Path) -> Result<CodexCredentials, String> {
@@ -6185,12 +6185,87 @@ pub(crate) fn reset_text(reset: DateTime<Utc>, now: DateTime<Utc>) -> String {
     }
 }
 
-fn codex_home() -> PathBuf {
+fn explicit_codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
-        .or_else(|| crate::user_home_dir().map(|home| home.join(".codex")))
+}
+
+fn default_codex_home() -> PathBuf {
+    crate::user_home_dir()
+        .map(|home| home.join(".codex"))
         .unwrap_or_else(|| PathBuf::from(".codex"))
+}
+
+fn orca_codex_accounts_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::user_home_dir()
+            .map(|home| home.join("Library/Application Support/orca/codex-accounts"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+fn codex_auth_path() -> PathBuf {
+    if let Some(explicit) = explicit_codex_home() {
+        return explicit.join("auth.json");
+    }
+    resolve_codex_auth_path(
+        &default_codex_home(),
+        orca_codex_accounts_dir().as_deref(),
+        Utc::now(),
+    )
+}
+
+fn resolve_codex_auth_path(
+    default_home: &Path,
+    orca_accounts_dir: Option<&Path>,
+    now: DateTime<Utc>,
+) -> PathBuf {
+    let default_auth = default_home.join("auth.json");
+    let mut candidates = vec![default_auth.clone()];
+
+    if let Some(orca_dir) = orca_accounts_dir {
+        if let Ok(entries) = fs::read_dir(orca_dir) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("home").join("auth.json");
+                if candidate.is_file() {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+
+    let refresh_cutoff =
+        now + chrono::Duration::minutes(CODEX_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES);
+
+    candidates
+        .into_iter()
+        .filter(|path| path.is_file())
+        .filter_map(|path| {
+            let credentials = load_codex_credentials_from(&path).ok()?;
+            let jwt_exp = jwt_expiration(&credentials.access_token);
+            let is_unexpired = jwt_exp.is_some_and(|exp| exp > refresh_cutoff);
+            let mtime = fs::metadata(&path)
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            Some((
+                (
+                    is_unexpired,
+                    jwt_exp,
+                    credentials.last_refresh,
+                    mtime,
+                    std::cmp::Reverse(path.clone()),
+                ),
+                path,
+            ))
+        })
+        .max_by(|(key_a, _), (key_b, _)| key_a.cmp(key_b))
+        .map(|(_, path)| path)
+        .unwrap_or(default_auth)
 }
 
 fn claude_credentials_path() -> PathBuf {
@@ -6785,6 +6860,147 @@ mod tests {
                 "{malformed}"
             );
         }
+    }
+
+    fn write_codex_auth_fixture(
+        path: &Path,
+        access_token: &str,
+        last_refresh: Option<DateTime<Utc>>,
+    ) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        let mut root = serde_json::json!({
+            "tokens": {
+                "access_token": access_token,
+                "refresh_token": "test-refresh-token",
+                "account_id": "acct-test",
+            }
+        });
+        if let Some(ts) = last_refresh {
+            root["last_refresh"] = Value::String(ts.to_rfc3339_opts(SecondsFormat::Millis, true));
+        }
+        fs::write(path, serde_json::to_string_pretty(&root).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn resolve_codex_auth_path_prefers_unexpired_orca_over_expired_default() {
+        let scope = TestRefreshScope::new("codex", "resolve-prefer-orca");
+        let now = Utc.timestamp_opt(1_796_900_000, 0).single().unwrap();
+        let default_home = scope.root().join(".codex");
+        let orca_dir = scope.root().join("orca/codex-accounts");
+
+        let default_auth = default_home.join("auth.json");
+        let orca_auth = orca_dir.join("acct-uuid-1/home/auth.json");
+
+        write_codex_auth_fixture(
+            &default_auth,
+            &codex_test_access_token((now - chrono::Duration::days(10)).timestamp()),
+            Some(now - chrono::Duration::days(20)),
+        );
+        write_codex_auth_fixture(
+            &orca_auth,
+            &codex_test_access_token((now + chrono::Duration::days(7)).timestamp()),
+            Some(now - chrono::Duration::days(3)),
+        );
+
+        let resolved = resolve_codex_auth_path(&default_home, Some(&orca_dir), now);
+        assert_eq!(resolved, orca_auth);
+    }
+
+    #[test]
+    fn resolve_codex_auth_path_selects_newest_unexpired_among_multiple_orca_accounts() {
+        let scope = TestRefreshScope::new("codex", "resolve-multi-orca");
+        let now = Utc.timestamp_opt(1_796_900_000, 0).single().unwrap();
+        let default_home = scope.root().join(".codex");
+        let orca_dir = scope.root().join("orca/codex-accounts");
+
+        let expired_auth = orca_dir.join("acct-expired/home/auth.json");
+        let older_auth = orca_dir.join("acct-older/home/auth.json");
+        let newer_exp_auth = orca_dir.join("acct-newer-exp/home/auth.json");
+        let newest_refresh_auth = orca_dir.join("acct-newest-refresh/home/auth.json");
+
+        write_codex_auth_fixture(
+            &expired_auth,
+            &codex_test_access_token((now - chrono::Duration::days(1)).timestamp()),
+            Some(now),
+        );
+        write_codex_auth_fixture(
+            &older_auth,
+            &codex_test_access_token((now + chrono::Duration::days(2)).timestamp()),
+            Some(now - chrono::Duration::hours(2)),
+        );
+        write_codex_auth_fixture(
+            &newer_exp_auth,
+            &codex_test_access_token((now + chrono::Duration::days(10)).timestamp()),
+            Some(now - chrono::Duration::hours(3)),
+        );
+        write_codex_auth_fixture(
+            &newest_refresh_auth,
+            &codex_test_access_token((now + chrono::Duration::days(10)).timestamp()),
+            Some(now - chrono::Duration::hours(1)),
+        );
+
+        let resolved = resolve_codex_auth_path(&default_home, Some(&orca_dir), now);
+        assert_eq!(resolved, newest_refresh_auth);
+    }
+
+    #[test]
+    fn resolve_codex_auth_path_falls_back_to_default_when_orca_missing_or_invalid() {
+        let scope = TestRefreshScope::new("codex", "resolve-fallback-default");
+        let now = Utc.timestamp_opt(1_796_900_000, 0).single().unwrap();
+        let default_home = scope.root().join(".codex");
+        let missing_orca_dir = scope.root().join("orca/missing-codex-accounts");
+
+        let resolved_missing =
+            resolve_codex_auth_path(&default_home, Some(&missing_orca_dir), now);
+        assert_eq!(resolved_missing, default_home.join("auth.json"));
+        assert_eq!(
+            load_codex_credentials_from(&resolved_missing).unwrap_err(),
+            CODEX_UNCONFIGURED_ERROR
+        );
+
+        let invalid_orca_dir = scope.root().join("orca/invalid-codex-accounts");
+        let malformed_auth = invalid_orca_dir.join("acct-bad/home/auth.json");
+        fs::create_dir_all(malformed_auth.parent().unwrap()).unwrap();
+        fs::write(&malformed_auth, "{not-valid-json").unwrap();
+
+        let api_key_auth = invalid_orca_dir.join("acct-apikey/home/auth.json");
+        fs::create_dir_all(api_key_auth.parent().unwrap()).unwrap();
+        fs::write(&api_key_auth, r#"{"OPENAI_API_KEY": "sk-test"}"#).unwrap();
+
+        let resolved_invalid =
+            resolve_codex_auth_path(&default_home, Some(&invalid_orca_dir), now);
+        assert_eq!(resolved_invalid, default_home.join("auth.json"));
+        assert_eq!(
+            load_codex_credentials_from(&resolved_invalid).unwrap_err(),
+            CODEX_UNCONFIGURED_ERROR
+        );
+    }
+
+    #[test]
+    fn resolve_codex_auth_path_keeps_default_when_newer_and_unexpired() {
+        let scope = TestRefreshScope::new("codex", "resolve-keep-default");
+        let now = Utc.timestamp_opt(1_796_900_000, 0).single().unwrap();
+        let default_home = scope.root().join(".codex");
+        let orca_dir = scope.root().join("orca/codex-accounts");
+
+        let default_auth = default_home.join("auth.json");
+        let orca_auth = orca_dir.join("acct-uuid-1/home/auth.json");
+
+        write_codex_auth_fixture(
+            &default_auth,
+            &codex_test_access_token((now + chrono::Duration::days(14)).timestamp()),
+            Some(now - chrono::Duration::hours(1)),
+        );
+        write_codex_auth_fixture(
+            &orca_auth,
+            &codex_test_access_token((now + chrono::Duration::days(7)).timestamp()),
+            Some(now - chrono::Duration::days(2)),
+        );
+
+        let resolved = resolve_codex_auth_path(&default_home, Some(&orca_dir), now);
+        assert_eq!(resolved, default_auth);
     }
 
     #[test]
