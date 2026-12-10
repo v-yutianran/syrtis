@@ -2616,7 +2616,14 @@ async fn fetch_claude_extra_inner(config_dir: &str) -> (&'static str, ProviderFe
 /// put the primary's numbers on this account's card, which is why a missing
 /// item is an error rather than a fall-through.
 fn load_claude_config_dir_credentials(config_dir: &str) -> Result<ClaudeCredentials, String> {
-    load_claude_config_dir_credentials_with(config_dir, load_claude_credentials_from_keychain_for)
+    let preferred_account = current_keychain_username();
+    load_claude_config_dir_credentials_with_account(
+        config_dir,
+        preferred_account.as_deref(),
+        |dir, account| {
+            load_claude_credentials_from_keychain_item(&claude_keychain_service(dir), account)
+        },
+    )
 }
 
 fn load_claude_config_dir_credentials_with<L>(
@@ -2626,8 +2633,26 @@ fn load_claude_config_dir_credentials_with<L>(
 where
     L: FnOnce(Option<&str>) -> Result<Option<String>, String>,
 {
-    let raw = load(Some(config_dir))?.ok_or_else(|| CLAUDE_EXTRA_UNCONFIGURED_ERROR.to_string())?;
-    match resolve_stored_claude_login(&raw, ClaudeCredentialSource::Keychain) {
+    let mut load = Some(load);
+    load_claude_config_dir_credentials_with_account(config_dir, None, |dir, _account| {
+        load.take()
+            .expect("unscoped config-dir keychain lookup runs once")(dir)
+    })
+}
+
+fn load_claude_config_dir_credentials_with_account<L>(
+    config_dir: &str,
+    preferred_account: Option<&str>,
+    mut load: L,
+) -> Result<ClaudeCredentials, String>
+where
+    L: FnMut(Option<&str>, Option<&str>) -> Result<Option<String>, String>,
+{
+    let resolution = resolve_claude_keychain_login_with(preferred_account, |account| {
+        load(Some(config_dir), account)
+    })
+    .unwrap_or(ClaudeLoginResolution::Absent);
+    match resolution {
         ClaudeLoginResolution::Ready(mut credentials) => {
             // `claude_login_scope_slot` names the primary directory's fixed
             // service for every Keychain credential. Re-point it at the item
@@ -3842,8 +3867,11 @@ fn load_claude_login_credentials() -> ClaudeLoginResolution {
             return ClaudeLoginResolution::Terminal(CLAUDE_CREDENTIALS_LOAD_ERROR.to_string())
         }
     }
-    load_stored_claude_login_with(
-        load_claude_credentials_from_keychain,
+    let service = claude_keychain_service(None);
+    let preferred_account = current_keychain_username();
+    load_stored_claude_login_with_account(
+        preferred_account.as_deref(),
+        |account| load_claude_credentials_from_keychain_item(&service, account),
         || match fs::read_to_string(claude_credentials_path()) {
             Ok(raw) => Ok(Some(raw)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -3860,17 +3888,85 @@ where
     LoadKeychain: FnOnce() -> Result<Option<String>, String>,
     LoadFile: FnOnce() -> Result<Option<String>, String>,
 {
-    match load_keychain() {
-        Ok(Some(raw)) => {
-            return resolve_stored_claude_login(&raw, ClaudeCredentialSource::Keychain);
-        }
-        Ok(None) => {}
-        Err(display) => return ClaudeLoginResolution::Terminal(display),
+    let mut load_keychain = Some(load_keychain);
+    load_stored_claude_login_with_account(
+        None,
+        |_account| {
+            load_keychain
+                .take()
+                .expect("unscoped keychain lookup runs once")()
+        },
+        load_file,
+    )
+}
+
+fn load_stored_claude_login_with_account<LoadKeychainItem, LoadFile>(
+    preferred_account: Option<&str>,
+    load_keychain_item: LoadKeychainItem,
+    load_file: LoadFile,
+) -> ClaudeLoginResolution
+where
+    LoadKeychainItem: FnMut(Option<&str>) -> Result<Option<String>, String>,
+    LoadFile: FnOnce() -> Result<Option<String>, String>,
+{
+    if let Some(resolution) =
+        resolve_claude_keychain_login_with(preferred_account, load_keychain_item)
+    {
+        return resolution;
     }
     match load_file() {
         Ok(Some(raw)) => resolve_stored_claude_login(&raw, ClaudeCredentialSource::File),
         Ok(None) => ClaudeLoginResolution::Absent,
         Err(display) => ClaudeLoginResolution::Terminal(display),
+    }
+}
+
+/// Resolve a Claude Keychain login item, preferring `preferred_account`
+/// (`-a <user>`) over an unscoped lookup (`None`).
+///
+/// When a Keychain holds multiple items under the same service (for example an
+/// `acct="unknown"` `mcpOAuth`-only item ordered ahead of the current user's
+/// `claudeAiOauth` item), querying `-a "$USER"` first prevents the unrelated
+/// entry from shadowing the user's real login while still falling back to an
+/// unscoped lookup when no user-named item has a Claude login.
+fn resolve_claude_keychain_login_with<LoadItem>(
+    preferred_account: Option<&str>,
+    mut load_item: LoadItem,
+) -> Option<ClaudeLoginResolution>
+where
+    LoadItem: FnMut(Option<&str>) -> Result<Option<String>, String>,
+{
+    let mut saw_absent_item = false;
+    if let Some(account) = preferred_account {
+        match load_item(Some(account)) {
+            Ok(Some(raw)) => {
+                match resolve_stored_claude_login(&raw, ClaudeCredentialSource::Keychain) {
+                    ClaudeLoginResolution::Ready(mut credentials) => {
+                        credentials.keychain_account = Some(account.to_string());
+                        return Some(ClaudeLoginResolution::Ready(credentials));
+                    }
+                    ClaudeLoginResolution::ExplicitLogout => {
+                        return Some(ClaudeLoginResolution::ExplicitLogout);
+                    }
+                    ClaudeLoginResolution::Terminal(display) => {
+                        return Some(ClaudeLoginResolution::Terminal(display));
+                    }
+                    ClaudeLoginResolution::Absent => {
+                        saw_absent_item = true;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(display) => return Some(ClaudeLoginResolution::Terminal(display)),
+        }
+    }
+    match load_item(None) {
+        Ok(Some(raw)) => Some(resolve_stored_claude_login(
+            &raw,
+            ClaudeCredentialSource::Keychain,
+        )),
+        Ok(None) => saw_absent_item.then_some(ClaudeLoginResolution::Absent),
+        Err(display) => Some(ClaudeLoginResolution::Terminal(display)),
     }
 }
 
@@ -4148,15 +4244,23 @@ fn claude_keychain_service_of(credentials: &ClaudeCredentials) -> &str {
     }
 }
 
-fn load_claude_credentials_from_keychain() -> Result<Option<String>, String> {
-    load_claude_credentials_from_keychain_for(None)
+/// Current login username used to prefer the user's own Keychain item (`-a`)
+/// before falling back to an unscoped service lookup.
+fn current_keychain_username() -> Option<String> {
+    current_keychain_username_from(|key| std::env::var(key).ok())
 }
 
-/// Read one config directory's credentials. `None` is the primary directory.
-fn load_claude_credentials_from_keychain_for(
-    config_dir: Option<&str>,
-) -> Result<Option<String>, String> {
-    load_claude_credentials_from_keychain_item(&claude_keychain_service(config_dir), None)
+fn current_keychain_username_from(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    ["USER", "LOGNAME"].into_iter().find_map(|key| {
+        lookup(key).and_then(|value| {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        })
+    })
 }
 
 #[cfg(target_os = "macos")]
@@ -4791,9 +4895,13 @@ where
     Item: FnOnce(&str, &str) -> Result<Option<String>, String>,
 {
     let service = claude_keychain_service_of(original);
-    let account = account_of(service).ok_or_else(|| {
-        "Claude Keychain account could not be captured during refresh.".to_string()
-    })?;
+    let account = original
+        .keychain_account
+        .clone()
+        .or_else(|| account_of(service))
+        .ok_or_else(|| {
+            "Claude Keychain account could not be captured during refresh.".to_string()
+        })?;
     let raw = item(service, &account)?
         .ok_or_else(|| "Claude Keychain credentials disappeared during refresh.".to_string())?;
     let mut credentials = parse_claude_credentials_data(&raw, ClaudeCredentialSource::Keychain)?;
@@ -5098,7 +5206,12 @@ fn validate_claude_keychain_target(
     let service = claude_keychain_service_of(credentials);
     claude_keychain_target_with(
         credentials,
-        || Ok(claude_keychain_account(service)),
+        || {
+            Ok(claude_keychain_account_for(
+                service,
+                credentials.keychain_account.as_deref(),
+            ))
+        },
         |captured_account| {
             load_claude_credentials_from_keychain_item(service, Some(captured_account))
                 .map_err(|_| ())
@@ -5129,7 +5242,12 @@ fn save_claude_credentials_to_keychain(
     let service = claude_keychain_service_of(credentials);
     let (account, data) = prepare_claude_keychain_write_with(
         credentials,
-        || Ok(claude_keychain_account(service)),
+        || {
+            Ok(claude_keychain_account_for(
+                service,
+                credentials.keychain_account.as_deref(),
+            ))
+        },
         |captured_account| {
             load_claude_credentials_from_keychain_item(service, Some(captured_account))
                 .map_err(|_| ())
@@ -5171,12 +5289,28 @@ fn save_claude_credentials_to_keychain(
 
 /// Read the account name `service`'s Claude Keychain item is stored under so
 /// the write-back updates that same item instead of creating a duplicate.
-#[cfg(target_os = "macos")]
 fn claude_keychain_account(service: &str) -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/security")
-        .args(["find-generic-password", "-s", service])
-        .output()
-        .ok()?;
+    claude_keychain_account_for(service, None)
+}
+
+#[cfg(target_os = "macos")]
+fn claude_keychain_account_for(service: &str, account: Option<&str>) -> Option<String> {
+    if let Some(account) = account {
+        if let Some(found) = claude_keychain_account_query(service, Some(account)) {
+            return Some(found);
+        }
+    }
+    claude_keychain_account_query(service, None)
+}
+
+#[cfg(target_os = "macos")]
+fn claude_keychain_account_query(service: &str, account: Option<&str>) -> Option<String> {
+    let mut command = std::process::Command::new("/usr/bin/security");
+    command.args(["find-generic-password", "-s", service]);
+    if let Some(account) = account {
+        command.args(["-a", account]);
+    }
+    let output = command.output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -5206,7 +5340,7 @@ fn claude_keychain_account(service: &str) -> Option<String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn claude_keychain_account(_service: &str) -> Option<String> {
+fn claude_keychain_account_for(_service: &str, _account: Option<&str>) -> Option<String> {
     None
 }
 
@@ -7682,6 +7816,186 @@ mod tests {
             },
         );
         assert!(matches!(login, ClaudeLoginResolution::Absent));
+        assert_eq!(file_loads.get(), 0);
+    }
+
+    #[test]
+    fn current_keychain_username_prefers_user_then_logname() {
+        assert_eq!(
+            current_keychain_username_from(|key| match key {
+                "USER" => Some(" alice ".to_string()),
+                "LOGNAME" => Some("bob".to_string()),
+                _ => None,
+            })
+            .as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            current_keychain_username_from(|key| match key {
+                "USER" => Some("   ".to_string()),
+                "LOGNAME" => Some("bob".to_string()),
+                _ => None,
+            })
+            .as_deref(),
+            Some("bob")
+        );
+        assert_eq!(current_keychain_username_from(|_| None), None);
+    }
+
+    #[test]
+    fn claude_keychain_prefers_current_user_over_unscoped_mcp_only_item() {
+        const ALICE_LOGIN: &str =
+            r#"{"claudeAiOauth":{"accessToken":"alice-access","refreshToken":"alice-refresh"}}"#;
+        let queried_accounts = std::cell::RefCell::new(Vec::new());
+        let file_loads = std::cell::Cell::new(0);
+        let login = load_stored_claude_login_with_account(
+            Some("alice"),
+            |account| {
+                queried_accounts
+                    .borrow_mut()
+                    .push(account.map(str::to_string));
+                match account {
+                    Some("alice") => Ok(Some(ALICE_LOGIN.to_string())),
+                    None => Ok(Some(MCP_OAUTH_ONLY_STORE.to_string())),
+                    _ => Ok(None),
+                }
+            },
+            || {
+                file_loads.set(file_loads.get() + 1);
+                Ok(None)
+            },
+        );
+        match login {
+            ClaudeLoginResolution::Ready(credentials) => {
+                assert_eq!(credentials.access_token, "alice-access");
+                assert_eq!(credentials.keychain_account.as_deref(), Some("alice"));
+            }
+            other => panic!("expected Ready from alice account, got {other:?}"),
+        }
+        assert_eq!(
+            *queried_accounts.borrow(),
+            vec![Some("alice".to_string())]
+        );
+        assert_eq!(file_loads.get(), 0);
+
+        // Isolated CLAUDE_CONFIG_DIR uses the same user-preferred lookup.
+        let extra = load_claude_config_dir_credentials_with_account(
+            G_TEST_CONFIG_DIR,
+            Some("alice"),
+            |dir, account| {
+                assert_eq!(dir, Some(G_TEST_CONFIG_DIR));
+                match account {
+                    Some("alice") => Ok(Some(ALICE_LOGIN.to_string())),
+                    None => Ok(Some(MCP_OAUTH_ONLY_STORE.to_string())),
+                    _ => Ok(None),
+                }
+            },
+        )
+        .expect("isolated config dir should prefer alice over mcpOAuth-only item");
+        assert_eq!(extra.access_token, "alice-access");
+        assert_eq!(extra.keychain_account.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn claude_keychain_falls_back_to_unscoped_when_user_item_missing_or_absent() {
+        const FALLBACK_LOGIN: &str =
+            r#"{"claudeAiOauth":{"accessToken":"fallback-access","refreshToken":"fallback-refresh"}}"#;
+        for (case, user_result) in [
+            ("not-found", Ok(None)),
+            ("mcp-only", Ok(Some(MCP_OAUTH_ONLY_STORE.to_string()))),
+        ] {
+            let queried_accounts = std::cell::RefCell::new(Vec::new());
+            let login = load_stored_claude_login_with_account(
+                Some("alice"),
+                |account| {
+                    queried_accounts
+                        .borrow_mut()
+                        .push(account.map(str::to_string));
+                    match account {
+                        Some("alice") => user_result.clone(),
+                        None => Ok(Some(FALLBACK_LOGIN.to_string())),
+                        _ => Ok(None),
+                    }
+                },
+                || Ok(None),
+            );
+            match login {
+                ClaudeLoginResolution::Ready(credentials) => {
+                    assert_eq!(credentials.access_token, "fallback-access", "{case}");
+                    assert_eq!(credentials.keychain_account, None, "{case}");
+                }
+                other => panic!("expected Ready from unscoped fallback ({case}), got {other:?}"),
+            }
+            assert_eq!(
+                *queried_accounts.borrow(),
+                vec![Some("alice".to_string()), None],
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_keychain_user_explicit_logout_or_terminal_does_not_fall_back() {
+        const FALLBACK_LOGIN: &str =
+            r#"{"claudeAiOauth":{"accessToken":"fallback-access","refreshToken":"fallback-refresh"}}"#;
+
+        // ExplicitLogout under current user must not fall back to unscoped or file.
+        let queried_accounts = std::cell::RefCell::new(Vec::new());
+        let file_loads = std::cell::Cell::new(0);
+        let logged_out = load_stored_claude_login_with_account(
+            Some("alice"),
+            |account| {
+                queried_accounts
+                    .borrow_mut()
+                    .push(account.map(str::to_string));
+                match account {
+                    Some("alice") => Ok(Some(
+                        r#"{"claudeAiOauth":{"refreshToken":"stale-only"}}"#.to_string(),
+                    )),
+                    None => Ok(Some(FALLBACK_LOGIN.to_string())),
+                    _ => Ok(None),
+                }
+            },
+            || {
+                file_loads.set(file_loads.get() + 1);
+                Ok(Some(FALLBACK_LOGIN.to_string()))
+            },
+        );
+        assert!(matches!(logged_out, ClaudeLoginResolution::ExplicitLogout));
+        assert_eq!(
+            *queried_accounts.borrow(),
+            vec![Some("alice".to_string())]
+        );
+        assert_eq!(file_loads.get(), 0);
+
+        // Terminal read error under current user must not fall back to unscoped or file.
+        let queried_accounts = std::cell::RefCell::new(Vec::new());
+        let file_loads = std::cell::Cell::new(0);
+        let terminal = load_stored_claude_login_with_account(
+            Some("alice"),
+            |account| {
+                queried_accounts
+                    .borrow_mut()
+                    .push(account.map(str::to_string));
+                match account {
+                    Some("alice") => Err(KEYCHAIN_EXIT_51.to_string()),
+                    None => Ok(Some(FALLBACK_LOGIN.to_string())),
+                    _ => Ok(None),
+                }
+            },
+            || {
+                file_loads.set(file_loads.get() + 1);
+                Ok(Some(FALLBACK_LOGIN.to_string()))
+            },
+        );
+        assert!(matches!(
+            terminal,
+            ClaudeLoginResolution::Terminal(ref d) if d == KEYCHAIN_EXIT_51
+        ));
+        assert_eq!(
+            *queried_accounts.borrow(),
+            vec![Some("alice".to_string())]
+        );
         assert_eq!(file_loads.get(), 0);
     }
 
