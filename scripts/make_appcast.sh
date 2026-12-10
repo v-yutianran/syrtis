@@ -58,10 +58,12 @@ case "$VERSION" in
   *-*) CHANNEL_ARG="--channel beta" ;;
 esac
 
+REPO="${GITHUB_REPOSITORY:-v-yutianran/syrtis}"
+
 "$GENERATE_APPCAST" \
   --ed-key-file "$KEY_FILE" \
-  --download-url-prefix "https://github.com/Nanako0129/syrtis/releases/download/$TAG/" \
-  --link "https://github.com/Nanako0129/syrtis/releases/tag/$TAG" \
+  --download-url-prefix "https://github.com/$REPO/releases/download/$TAG/" \
+  --link "https://github.com/$REPO/releases/tag/$TAG" \
   --embed-release-notes \
   --maximum-versions 5 \
   $CHANNEL_ARG \

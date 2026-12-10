@@ -177,13 +177,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>SUEnableInstallerLauncherService</key>
     <false/>
     <key>SUPublicEDKey</key>
-    <string>EzyeEi0NEwYK/pYigOPVClXmbmnHXXBEHM7r2uy8GYs=</string>
-    <!-- raw main-branch URL: GitHub's releases/latest/download excludes
-         prerelease-flagged releases, which would break the beta channel.
-         The old TokenBar-Native path keeps redirecting here for existing
-         beta installs (the name is never reclaimed). -->
+    <string>${SPARKLE_PUBLIC_ED_KEY:-Mkvp8s0OqYZDO2Tkz1oPUzywBER9mEErHZo0jWdFIMw=}</string>
+    <!-- Fork Sparkle feed: served from v-yutianran/syrtis main branch so
+         in-app updates track this fork independently of upstream releases. -->
     <key>SUFeedURL</key>
-    <string>https://raw.githubusercontent.com/Nanako0129/syrtis/main/appcast.xml</string>
+    <string>${SPARKLE_FEED_URL:-https://raw.githubusercontent.com/v-yutianran/syrtis/main/appcast.xml}</string>
 </dict>
 </plist>
 PLIST
